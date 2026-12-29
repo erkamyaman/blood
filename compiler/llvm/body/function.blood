@@ -242,9 +242,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         if stack_cap_unwind_chain(c, run.state) && s.kind is .Local && !s.guarded
             && at < homes.slots.len() && at < c.ownership.slots.len()
             && homes.slots[at] is .Own && !c.ownership.slots[at].borrowed && staged_def(c, s.id) is .None {
-            if unwrap_buf_elem(m, s.ty) is .Some(elem) && elem.to_u64() < m.types.len()
+            let close = deferred_close(m, mut e.memo, f, s)?
+            if close != "" || unwrap_buf_elem(m, s.ty) is .Some(elem) && elem.to_u64() < m.types.len()
                 && m.types[elem.to_u64()] is .Scalar && !ty_wraps_std_box(m, e.memo.abi, s.ty) {
-                run.state.trap_buffers.push(s.id)
+                run.state.trap_locals.push((s.id, move close))
                 inst_ir2(mut e.out, run.state, "  ~0 = alloca ~1, align 8", ir_id("%trapbuf_", at), STACK_CAP_NODE_TY)
             }
         }
@@ -848,7 +849,7 @@ priv fn is_pure_scalar_binary(bo: BirBinOp) -> bool {
 /// One op the ownership plan left to the core emitters: every op borrows the emitter beside the
 /// function's read-only facts (`run.ctx`, `run.ops`, `run.scan`), so calls borrow `args` in place.
 pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
-    let mark = protect_buffers(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ops[at])?
+    let mark = protect_locals(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ops[at])?
     match run.ops[at] {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?
@@ -870,8 +871,40 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
     }
 }
 
-/// Only bracket operations that cannot transfer a local buffer to their callee.
-priv fn protects_buffers(m: BirModule, f: BirFunction, op: BirOp) -> bool {
+/// Recognize an isolated defer body taking a linear descriptor into close_quiet.
+/// A matching field layout alone cannot authorize closing a handle.
+priv fn deferred_close(m: BirModule, mut memo: EmitMemo, f: BirFunction, slot: BirSlot) -> str fails { BodyGap } {
+    if slot.ty.to_u64() >= m.types.len() { return "" }
+    let .Struct { def } = m.types[slot.ty.to_u64()] else { return "" }
+    let .Some(row) = struct_at(m, def) else { return "" }
+    let sd = m.structs[row.to_u64()]
+    if !sd.linear || sd.fields.len() != 1 || sd.fields[0].ty.to_u64() >= m.types.len()
+        || !(m.types[sd.fields[0].ty.to_u64()] is .Scalar { scalar: .I32 }) { return "" }
+    for b in f.blocks {
+        if b.insts.len() != 2 { continue }
+        let .TakeSlot { dst, slot: owner } = b.insts[0].op else { continue }
+        if owner != slot.id { continue }
+        let .Call { callee, args, .. } = b.insts[1].op else { continue }
+        if args.len() != 1 || !(args[0] is .ByValue { reg, convention: .Move } && reg == dst) { continue }
+        let symbol = memo_fn_symbol(m, memo, callee)?
+        if !symbol.starts_with("@blood$$std.os.close_quiet$$") { continue }
+        let at = fn_row_or_gap(memo.abi.functions, callee)?
+        let abi = callee_abi(m, mut memo.abi, callee, m.functions[at].function)
+        if abi.caller_site || abi.params.len() != 1 { continue }
+        let .Scalar { value: arg } = abi.params[0] else { continue }
+        let .Scalar { value: ret } = abi.ret else { continue }
+        if llvm_value_ty(arg) != "i32" || llvm_value_ty(ret) != "i8" { continue }
+        for prev in f.blocks {
+            if prev.term is .Jump { target } && target == b.id && !prev.insts.is_empty() && prev.insts[prev.insts.len() - 1].op is .UnwindBegin { .. } {
+                return symbol
+            }
+        }
+    }
+    ""
+}
+
+/// Only bracket operations that cannot transfer a tracked local to their callee.
+priv fn protects_locals(m: BirModule, f: BirFunction, op: BirOp) -> bool {
     match op {
         .Binary { op: .IntDivChecked | .IntRemChecked, .. } => true
         .Call { args, .. } => {
@@ -888,18 +921,18 @@ priv fn protects_buffers(m: BirModule, f: BirFunction, op: BirOp) -> bool {
 }
 
 /// Register initialized owners only for the duration of this operation. The -1
-/// offset marks a stack-owned slot, never a heap overflow node. On success the
+/// offset marks a buffer and -2 a deferred descriptor close. On success the
 /// original chain is restored and ordinary ownership cleanup remains in charge.
-priv fn protect_buffers(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) -> Option<u64> fails { BodyGap } {
-    if fe.trap_buffers.is_empty() || !protects_buffers(m, c.f, op) { return .None }
+priv fn protect_locals(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) -> Option<u64> fails { BodyGap } {
+    if fe.trap_locals.is_empty() || !protects_locals(m, c.f, op) { return .None }
     let pal = ptr_bytes(memo.abi.ptr)
     let n = fresh_tmp(mut fe)
     let hp = ir_id("%traphp_", n)
     let prev = ir_id("%trapold_", n)
     let jp = ir_id("%trapjp_", n)
     let active = false
-    for i in 0..fe.trap_buffers.len() {
-        let id = fe.trap_buffers[i]
+    for i in 0..fe.trap_locals.len() {
+        let (id, close) = fe.trap_locals[i]
         if !(fe.states[id.to_u64()] is .Init) { continue }
         if !active {
             for sym in ["@__blood_stack_cap_head", "@__blood_export_jmp"] {
@@ -913,11 +946,14 @@ priv fn protect_buffers(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
             active = true
         }
         let ty = c.f.slots[id.to_u64()].ty
-        let gid = glue_id(mut fe, c, m, mut memo.abi, ty, .Drop)
-        let tag = memo_glue_tag(m, memo, gid, ty)?
+        let cleanup = if close != "" { close.clone() } else {
+            let gid = glue_id(mut fe, c, m, mut memo.abi, ty, .Drop)
+            let tag = memo_glue_tag(m, memo, gid, ty)?
+            "@__blood_drop_$tag"
+        }
         let node = ir_id("%trapbuf_", id.to_u64())
         push_ir_store(mut out, fe, "ptr", prev, node, pal)
-        let fields = [hp.clone(), slot_ptr(fe, id)?, jp.clone(), "@__blood_drop_$tag", "-1"]
+        let fields = [hp.clone(), slot_ptr(fe, id)?, jp.clone(), move cleanup, if close != "" { "-2" } else { "-1" }]
         for j in 0..fields.len() {
             let field = ir_id("%trapfield_", fresh_tmp(mut fe))
             push_ir_gep_field(mut out, fe, field, STACK_CAP_NODE_TY, node, j + 1)
