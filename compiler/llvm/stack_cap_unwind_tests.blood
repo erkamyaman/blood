@@ -855,3 +855,30 @@ test "fallback scope unwind drains TLS_UNWIND_CLEANUP_HEAD in LIFO order above t
         assert r.stdout == "OK\n"
     }
 }
+
+test "every named trap links initialized local owners once and skips moved slots" {
+    for name in trap_names() {
+        let fe = plain_frame()
+        fe.rt_mode = .Library
+        fe.trap_locals.push((0, "@drop_buf", "-1"))
+        fe.trap_locals.push((1, "@close_fd", "-2"))
+        fe.frame.slots.push(.Ptr { name: "%buf" })
+        fe.frame.slots.push(.Ptr { name: "%fd" })
+        fe.states.push(.Init)
+        fe.states.push(.Init)
+        let out = ""
+        inst_trap(mut out, mut fe, name)
+        assert out.contains("store ptr @drop_buf")
+        assert out.contains("store ptr @close_fd")
+        assert out.contains("call void @__blood_trap_$name")
+        fe.states[0] = .Uninit
+        out = ""
+        inst_trap(mut out, mut fe, name)
+        assert !out.contains("@drop_buf")
+        assert out.contains("@close_fd")
+        fe.trap_chain_live = true
+        out = ""
+        inst_trap(mut out, mut fe, name)
+        assert !out.contains("@__blood_stack_cap_head")
+    }
+}

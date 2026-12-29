@@ -99,6 +99,7 @@ priv fn push_emitter_trap(mut out: str, mut fe: FnEmitter, kind: str, origin: Op
         let (fn_id, expr_word) = intern_compact_wasm_trap(mut fe.traps, fe_blame_sym(fe), origin, kind)
         out.push("  call void @__blood_trap_"); out.push(kind); out.push("_id(i32 "); out.push_u64(fn_id.to_u64()); out.push(", i32 "); out.push_i64(expr_word.to_i64()); out.push(") #1")
     } else {
+        let _ = register_trap_locals(mut out, mut fe)
         let site = emitter_site(mut fe, origin)
         out.push("  call void @__blood_trap_"); out.push(kind); out.push("(ptr "); out.push(site); out.push(") #1")
     }

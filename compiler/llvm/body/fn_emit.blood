@@ -127,7 +127,8 @@ pub struct FnEmitter {
     traps: TrapSiteTable
     glue: Vec<u32>
     states: Vec<SlotState>
-    trap_locals: Vec<(u32, str)> = []
+    trap_locals: Vec<(u32, str, str)> = []
+    trap_chain_live: bool = false
     moved: Vec<u32>
     call_slots: CallSlots = CallSlots { block: 0, inst: 0, next: 0 }
     /// The thread-local locals this function has taken, numbered per function: every body line
