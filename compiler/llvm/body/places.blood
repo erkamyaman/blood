@@ -524,6 +524,7 @@ pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
     } else if fe.ptr_width is PtrWidth.B32 {
         rt_bounds_trap(mut out, mut fe)
     } else {
+        let _ = register_trap_locals(mut out, mut fe)
         let site = emitter_site(mut fe, pos_origin(fe))
         emit_ir3(mut out, fe, "  call void @__blood_trap_bounds(ptr ~0, i64 ~1, i64 ~2) #1\n  unreachable\n", 0, site, idx, len)
     }
